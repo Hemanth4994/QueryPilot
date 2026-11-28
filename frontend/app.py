@@ -10,7 +10,7 @@ import plotly.io as pio
 import streamlit as st
 
 BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000").rstrip("/")
-MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "2048"))
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "200"))
 
 st.set_page_config(page_title="AI-BI Analytics Agent", page_icon="📊", layout="wide")
 st.title("🤖 AI-Powered Business Intelligence")

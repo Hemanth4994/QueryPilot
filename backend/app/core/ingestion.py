@@ -1,4 +1,4 @@
-"""Streaming CSV upload ingestion (up to 2 GB) via PostgreSQL COPY, auto-indexing, and Schema RAG."""
+"""Streaming CSV upload ingestion (up to 200 MB) via PostgreSQL COPY, auto-indexing, and Schema RAG."""
 
 import codecs
 import hashlib

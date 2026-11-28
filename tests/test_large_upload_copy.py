@@ -1,4 +1,4 @@
-"""Tests for 2 GB upload limits, disk streaming, PostgreSQL COPY, auto-indexing, and ANALYZE."""
+"""Tests for 200 MB upload limits, disk streaming, PostgreSQL COPY, auto-indexing, and ANALYZE."""
 
 from contextlib import contextmanager
 from pathlib import Path
@@ -78,7 +78,9 @@ def upload_env(tmp_path, monkeypatch):
 
 
 def test_2gb_limits_and_worker_timeout_configured():
-    assert settings.max_upload_size_bytes >= 2 * 1024 * 1024 * 1024
+    assert settings.max_upload_size_bytes == 209715200
+    assert settings.max_user_storage_mb == 1024
+    assert settings.max_tables_per_user == 10
     assert settings.worker_job_timeout_seconds >= 1800
     assert WorkerSettings.job_timeout == settings.worker_job_timeout_seconds
 

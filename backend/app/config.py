@@ -76,11 +76,27 @@ class Settings(BaseSettings):
         ),
     )
     max_upload_size_bytes: int = Field(
-        default=2 * 1024 * 1024 * 1024,
+        default=209715200,
         ge=1,
         validation_alias=AliasChoices(
             "MAX_UPLOAD_SIZE_BYTES",
             "max_upload_size_bytes",
+        ),
+    )
+    max_user_storage_mb: int = Field(
+        default=1024,
+        ge=1,
+        validation_alias=AliasChoices(
+            "MAX_USER_STORAGE_MB",
+            "max_user_storage_mb",
+        ),
+    )
+    max_tables_per_user: int = Field(
+        default=10,
+        ge=1,
+        validation_alias=AliasChoices(
+            "MAX_TABLES_PER_USER",
+            "max_tables_per_user",
         ),
     )
     upload_dir: str = Field(

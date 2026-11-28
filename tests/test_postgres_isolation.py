@@ -1,15 +1,23 @@
 """Real PostgreSQL database-layer tenant role isolation and XML-leak blocking tests."""
 
 import os
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 import uuid
 
+import fakeredis.aioredis
+from fastapi.testclient import TestClient
 import pandas as pd
 import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
+from backend.app.api.routes import _get_user_storage_usage
 from backend.app.config import settings
-from backend.app.core import auth, database, ingestion, sql_guard
+from backend.app.core import auth, cache, database, ingestion, sql_guard
+from backend.app.core.llm_client import reset_genai_client
+from backend.app.main import app
+from backend.app.worker import set_arq_pool_for_tests
 
 
 def _postgres_env_urls() -> tuple[str, str] | None:
@@ -292,3 +300,212 @@ def test_postgres_copy_preserves_numeric_and_rejects_text_downgrade(live_pg_engi
         with write_eng.begin() as conn:
             conn.execute(text(f'DROP TABLE IF EXISTS "{float_table}" CASCADE;'))
             conn.execute(text(f'DROP TABLE IF EXISTS "{dirty_table}" CASCADE;'))
+
+
+def test_postgres_upload_storage_quota_table_count_and_prefix_isolation(
+    live_pg_engines,
+    tmp_path,
+    monkeypatch,
+):
+    """Verify PostgreSQL storage quota, table count cap, replacement, and u_1_ vs u_10_ escaping."""
+    write_eng, _ = live_pg_engines
+    suffix = uuid.uuid4().hex[:8]
+    prev_upload_dir = settings.upload_dir
+    prev_max_storage = settings.max_user_storage_mb
+    prev_max_tables = settings.max_tables_per_user
+    prev_async_thresh = settings.async_upload_threshold_bytes
+    prev_key = settings.gemini_api_key
+
+    upload_dir = tmp_path / "pg_quota_uploads"
+    settings.upload_dir = str(upload_dir)
+    settings.gemini_api_key = "test-quota-mock-key"
+    settings.async_upload_threshold_bytes = 5 * 1024 * 1024
+
+    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    cache.set_redis_client_for_tests(fake_redis)
+    stub_arq = MagicMock()
+    set_arq_pool_for_tests(stub_arq)
+
+    mock_client = MagicMock()
+    mock_client.models.embed_content.side_effect = lambda *, model, contents, config=None: (
+        SimpleNamespace(embeddings=[SimpleNamespace(values=[1.0, 0.0, 0.0])])
+    )
+    monkeypatch.setattr("backend.app.core.llm_client.get_genai_client", lambda: mock_client)
+
+    created_tables: list[str] = []
+    registered_ids: list[int] = []
+
+    try:
+        with TestClient(app) as client:
+            reg = client.post(
+                "/api/v1/auth/register",
+                json={"email": f"pg_quota_{suffix}@example.com", "password": "StrongPassword1!"},
+            )
+            assert reg.status_code == 201
+            uid = reg.json()["user"]["id"]
+            registered_ids.append(uid)
+            headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+            # 1. Isolation: u_{uid}0_* and u_10_* must NOT count toward user uid (or user 1)
+            other_tenant_tbl = f"u_{uid}0_isolated_{suffix}"
+            lit_ten_tbl = f"u_10_isolated_{suffix}"
+            created_tables.extend([other_tenant_tbl, lit_ten_tbl])
+            with write_eng.begin() as conn:
+                conn.execute(text(f'CREATE TABLE "{other_tenant_tbl}" (id INT, payload TEXT);'))
+                conn.execute(
+                    text(
+                        f"INSERT INTO \"{other_tenant_tbl}\" (id, payload) "
+                        "SELECT g, repeat('x', 400) FROM generate_series(1, 3500) AS g;"
+                    )
+                )
+                conn.execute(text(f'CREATE TABLE "{lit_ten_tbl}" (id INT, payload TEXT);'))
+                conn.execute(
+                    text(
+                        f"INSERT INTO \"{lit_ten_tbl}\" (id, payload) "
+                        "SELECT g, repeat('y', 400) FROM generate_series(1, 3500) AS g;"
+                    )
+                )
+
+            usage_uid, count_uid, repl_uid = _get_user_storage_usage(uid, f"u_{uid}_probe")
+            assert usage_uid == 0 and count_uid == 0 and repl_uid is False
+            usage_u1, count_u1, repl_u1 = _get_user_storage_usage(1, f"u_1_probe_{suffix}")
+            assert usage_u1 >= 0 and repl_u1 is False
+            # Confirm literal user 1 ignores u_10_isolated_<suffix>
+            assert _get_user_storage_usage(uid, other_tenant_tbl)[1] == 0
+
+            # Even with tight limits (1 table, 1 MB), user uid can still upload because u_{uid}0_* is isolated
+            settings.max_tables_per_user = 1
+            settings.max_user_storage_mb = 1
+            tiny_csv = b"id,val\n1,10\n2,20\n"
+            r_iso = client.post(
+                "/api/v1/upload",
+                headers=headers,
+                files={"file": (f"iso_{suffix}.csv", tiny_csv, "text/csv")},
+            )
+            assert r_iso.status_code == 200
+            iso_tbl = r_iso.json()["table_name"]
+            created_tables.append(iso_tbl)
+
+            # 2. Table count cap (MAX_TABLES_PER_USER=2): 3rd distinct table -> 413; replacement -> 200
+            settings.max_user_storage_mb = 10
+            settings.max_tables_per_user = 2
+            second_name = f"second_{suffix}.csv"
+            r_second = client.post(
+                "/api/v1/upload",
+                headers=headers,
+                files={"file": (second_name, tiny_csv, "text/csv")},
+            )
+            assert r_second.status_code == 200
+            created_tables.append(r_second.json()["table_name"])
+
+            third_resp = client.post(
+                "/api/v1/upload",
+                headers=headers,
+                files={"file": (f"third_{suffix}.csv", tiny_csv, "text/csv")},
+            )
+            assert third_resp.status_code == 413
+            assert list(upload_dir.glob("*")) == []
+
+            third_async = client.post(
+                "/api/v1/upload",
+                params={"async_mode": "true"},
+                headers=headers,
+                files={"file": (f"third_{suffix}.csv", tiny_csv, "text/csv")},
+            )
+            assert third_async.status_code == 413
+            assert list(upload_dir.glob("*")) == []
+
+            replace_resp = client.post(
+                "/api/v1/upload",
+                headers=headers,
+                files={"file": (second_name, b"id,val\n1,99\n", "text/csv")},
+            )
+            assert replace_resp.status_code == 200
+            assert replace_resp.json()["row_count"] == 1
+
+            # 3. Storage quota cap (MAX_USER_STORAGE_MB=1): second upload pushing over -> 413 + cleanup
+            reg2 = client.post(
+                "/api/v1/auth/register",
+                json={"email": f"pg_quota2_{suffix}@example.com", "password": "StrongPassword1!"},
+            )
+            assert reg2.status_code == 201
+            uid2 = reg2.json()["user"]["id"]
+            registered_ids.append(uid2)
+            headers2 = {"Authorization": f"Bearer {reg2.json()['access_token']}"}
+
+            settings.max_user_storage_mb = 1
+            settings.max_tables_per_user = 10
+
+            pad = "a" * 180
+            first_big = ("id,txt\n" + "".join(f"{i},{pad}\n" for i in range(1, 2501))).encode("utf-8")
+            r_q1 = client.post(
+                "/api/v1/upload",
+                headers=headers2,
+                files={"file": (f"qone_{suffix}.csv", first_big, "text/csv")},
+            )
+            assert r_q1.status_code == 200
+            q1_tbl = r_q1.json()["table_name"]
+            created_tables.append(q1_tbl)
+
+            second_big = ("id,txt\n" + "".join(f"{i},{pad}\n" for i in range(1, 3501))).encode("utf-8")
+            r_q2 = client.post(
+                "/api/v1/upload",
+                headers=headers2,
+                files={"file": (f"qtwo_{suffix}.csv", second_big, "text/csv")},
+            )
+            assert r_q2.status_code == 413
+            assert list(upload_dir.glob("*")) == []
+
+            r_q2_async = client.post(
+                "/api/v1/upload",
+                params={"async_mode": "true"},
+                headers=headers2,
+                files={"file": (f"qtwo_{suffix}.csv", second_big, "text/csv")},
+            )
+            assert r_q2_async.status_code == 413
+            assert list(upload_dir.glob("*")) == []
+
+            # Re-uploading existing qone replaces its storage cleanly without hitting quota
+            r_q1_replace = client.post(
+                "/api/v1/upload",
+                headers=headers2,
+                files={"file": (f"qone_{suffix}.csv", first_big, "text/csv")},
+            )
+            assert r_q1_replace.status_code == 200
+    finally:
+        cache.set_redis_client_for_tests(None)
+        set_arq_pool_for_tests(None)
+        reset_genai_client()
+        settings.upload_dir = prev_upload_dir
+        settings.max_user_storage_mb = prev_max_storage
+        settings.max_tables_per_user = prev_max_tables
+        settings.async_upload_threshold_bytes = prev_async_thresh
+        settings.gemini_api_key = prev_key
+        with write_eng.begin() as conn:
+            for tbl in created_tables:
+                conn.execute(text(f'DROP TABLE IF EXISTS "{tbl}" CASCADE;'))
+            if registered_ids:
+                conn.execute(
+                    text("DELETE FROM schema_embeddings WHERE owner_id = ANY(:uids);"),
+                    {"uids": registered_ids},
+                )
+                conn.execute(
+                    text("DELETE FROM users WHERE id = ANY(:uids);"),
+                    {"uids": registered_ids},
+                )
+                for uid_cleanup in registered_ids:
+                    rname = database.tenant_role_name(uid_cleanup)
+                    conn.execute(
+                        text(
+                            f"""
+                            DO $$
+                            BEGIN
+                                IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{rname}') THEN
+                                    DROP OWNED BY {rname};
+                                    DROP ROLE {rname};
+                                END IF;
+                            END
+                            $$;
+                            """
+                        )
+                    )

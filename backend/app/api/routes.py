@@ -32,8 +32,13 @@ from ..core.cache import (
     set_cached_query,
     set_cached_schema,
 )
-from ..core.database import get_engine, get_schema_for_llm, get_structured_schema
-from ..core.ingestion import ingest_csv_file
+from ..core.database import (
+    get_engine,
+    get_schema_for_llm,
+    get_structured_schema,
+    is_postgres,
+)
+from ..core.ingestion import ingest_csv_file, resolve_table_name
 from ..core.schema_rag import index_all_tables
 from ..core.telemetry import (
     QueryTelemetryEvent,
@@ -286,6 +291,44 @@ async def _stream_upload_to_disk(file: UploadFile) -> tuple[Path, int]:
     return staged_path, total_bytes
 
 
+def _get_user_storage_usage(user_id: int, target_table: str) -> tuple[int, int, bool]:
+    """Return (usage_bytes_excluding_target, table_count, target_exists) for user_id on Postgres."""
+    eng = get_engine()
+    pattern = f"u\\_{user_id}\\_%"
+    usage_sql = text(
+        r"""
+        SELECT
+            COALESCE(SUM(pg_total_relation_size(c.oid)), 0) AS total_bytes,
+            COUNT(*) AS table_count
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND c.relkind = 'r'
+          AND c.relname LIKE :pattern ESCAPE '\'
+        """
+    )
+    target_sql = text(
+        """
+        SELECT COALESCE(pg_total_relation_size(c.oid), 0) AS existing_bytes
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND c.relkind = 'r'
+          AND c.relname = :table_name
+        """
+    )
+    with eng.connect() as conn:
+        row = conn.execute(usage_sql, {"pattern": pattern}).one()
+        total_bytes = int(row[0] or 0)
+        table_count = int(row[1] or 0)
+        existing_row = conn.execute(target_sql, {"table_name": target_table}).first()
+
+    if existing_row is not None:
+        existing_bytes = int(existing_row[0] or 0)
+        return max(0, total_bytes - existing_bytes), table_count, True
+    return total_bytes, table_count, False
+
+
 @router.post(
     "/upload",
     response_model=UploadResponse | JobSubmittedResponse,
@@ -295,13 +338,51 @@ async def upload_csv(
     async_mode: bool = Query(default=False, description="Enqueue CSV ingestion in worker."),
     current_user: User = Depends(get_current_user),
 ):
-    """Stream tenant-scoped CSV (up to 2 GB) to disk and ingest via Postgres COPY or worker."""
+    """Stream tenant-scoped CSV (up to 200 MB) to disk and ingest via Postgres COPY or worker."""
     await enforce_rate_limit(current_user.id, scope="api")
 
     filename = file.filename or "uploaded.csv"
     if not filename.lower().endswith(".csv"):
         raise ValueError("Only .csv files are supported.")
+
+    eng = get_engine()
+    pg_quota_check = is_postgres(eng)
+    usage_bytes = 0
+    quota_bytes = int(settings.max_user_storage_mb) * 1024 * 1024
+    if pg_quota_check:
+        target_table = resolve_table_name(filename, user_id=current_user.id)
+        usage_bytes, table_count, is_replacement = await run_in_threadpool(
+            _get_user_storage_usage,
+            current_user.id,
+            target_table,
+        )
+        projected_tables = table_count if is_replacement else table_count + 1
+        max_tables = int(settings.max_tables_per_user)
+        if projected_tables > max_tables:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"Table limit reached: maximum {max_tables} tables allowed per user.",
+            )
+        if usage_bytes >= quota_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=(
+                    f"Storage quota exceeded: user storage limit is "
+                    f"{settings.max_user_storage_mb} MB."
+                ),
+            )
+
     staged_path, total_bytes = await _stream_upload_to_disk(file)
+
+    if pg_quota_check and usage_bytes + total_bytes > quota_bytes:
+        staged_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=(
+                f"Uploaded CSV would exceed your {settings.max_user_storage_mb} MB "
+                "user storage quota."
+            ),
+        )
 
     if async_mode or total_bytes > settings.async_upload_threshold_bytes:
         try:
