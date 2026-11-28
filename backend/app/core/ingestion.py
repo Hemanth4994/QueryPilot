@@ -31,6 +31,15 @@ _STREAM_CHUNK_BYTES = 1024 * 1024
 _SQLITE_CHUNK_ROWS = 50000
 _MAX_AUTO_INDEXES = 4
 _DATE_HINT_RE = re.compile(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}")
+_NUMERIC_PG_TYPES = frozenset({"BIGINT", "DOUBLE PRECISION", "NUMERIC"})
+_NUMERIC_LITERAL_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_NUMERIC_SPECIAL_LITERALS = frozenset(
+    {"nan", "inf", "-inf", "+inf", "infinity", "-infinity", "+infinity"}
+)
+_PG_COPY_CONTEXT_RE = re.compile(
+    r'CONTEXT:\s+COPY\s+[^,\n]+,\s+line\s+\d+,\s+column\s+(.+?):\s+"(.*)"\s*$',
+    re.IGNORECASE | re.MULTILINE,
+)
 _PG_COPY_COL_ERR_RE = re.compile(r'column\s+"?([^":\n]+?)"?\s*:', re.IGNORECASE)
 
 
@@ -167,6 +176,58 @@ def _stream_utf8_to_copy(file_path: Path, encoding: str, copy: Any) -> None:
             copy.write(tail.encode("utf-8"))
 
 
+def _is_numeric_literal(raw_value: str) -> bool:
+    """Return True when raw_value represents a valid numeric literal (including NaN/Inf)."""
+    cleaned = raw_value.strip()
+    if not cleaned:
+        return False
+    return bool(
+        _NUMERIC_LITERAL_RE.match(cleaned)
+        or cleaned.lower() in _NUMERIC_SPECIAL_LITERALS
+    )
+
+
+def _extract_copy_error_column_and_value(err_msg: str) -> tuple[str | None, str | None]:
+    """Extract failing column name and offending value from a PostgreSQL COPY error message."""
+    ctx_match = _PG_COPY_CONTEXT_RE.search(err_msg)
+    if ctx_match:
+        return ctx_match.group(1).strip().strip('"'), ctx_match.group(2)
+    col_match = _PG_COPY_COL_ERR_RE.search(err_msg)
+    if col_match:
+        return col_match.group(1).strip().strip('"'), None
+    return None, None
+
+
+def _next_column_type_on_copy_error(
+    col_name: str,
+    current_type: str,
+    offending_value: str | None,
+    err_msg: str,
+) -> str:
+    """Choose the next safe PostgreSQL type or raise ValueError instead of silent numeric->TEXT."""
+    if current_type in _NUMERIC_PG_TYPES:
+        is_out_of_range = "out of range" in err_msg.lower()
+        val_is_numeric = offending_value is not None and _is_numeric_literal(offending_value)
+        if current_type == "BIGINT":
+            if is_out_of_range:
+                return "NUMERIC"
+            if val_is_numeric:
+                return "DOUBLE PRECISION"
+        elif current_type == "DOUBLE PRECISION" and is_out_of_range:
+            return "NUMERIC"
+
+        val_detail = f" (offending value: {offending_value!r})" if offending_value is not None else ""
+        raise ValueError(
+            f"Numeric column '{col_name}' ({current_type}) failed PostgreSQL COPY{val_detail}. "
+            f"Refusing to convert a numeric column to TEXT: {err_msg}"
+        )
+
+    if current_type != "TEXT":
+        return "TEXT"
+
+    raise ValueError(f"Unable to ingest CSV via PostgreSQL COPY: {err_msg}")
+
+
 def _ingest_postgres_copy(
     file_path: Path,
     encoding: str,
@@ -174,13 +235,15 @@ def _ingest_postgres_copy(
     columns: list[str],
     df_sample: pd.DataFrame,
     eng: Engine,
-) -> tuple[int, list[str], str]:
+) -> tuple[int, list[str], str, list[str]]:
     """Stream CSV into a staging table via PostgreSQL COPY, build indexes, ANALYZE, and swap."""
     col_types = _infer_pg_column_types(df_sample)
     cols_sql = ", ".join(_quote_ident(col) for col in columns)
     staging_name = f"_stg_{table_name[:42]}_{uuid.uuid4().hex[:8]}"
+    warnings: list[str] = []
+    max_attempts = min(max(3, len(col_types) * 2 + 2), 32)
 
-    for attempt in range(3):
+    for attempt in range(max_attempts):
         col_defs = ", ".join(
             f"{_quote_ident(col)} {col_types.get(col, 'TEXT')}" for col in columns
         )
@@ -214,35 +277,24 @@ def _ingest_postgres_copy(
                     )
                 cur.execute(f"ANALYZE {_quote_ident(table_name)};")
             raw_conn.commit()
-            return row_count, index_cols, "postgres_copy"
+            return row_count, index_cols, "postgres_copy", warnings
         except Exception as exc:
             raw_conn.rollback()
             err_msg = str(exc)
-            match = _PG_COPY_COL_ERR_RE.search(err_msg)
-            widened = False
-            if match and match.group(1) in col_types and col_types[match.group(1)] != "TEXT":
-                bad_col = match.group(1)
-                logger.warning(
-                    "Widening column '%s' of '%s' to TEXT after COPY type mismatch: %s",
-                    bad_col,
-                    table_name,
-                    err_msg,
+            bad_col, bad_val = _extract_copy_error_column_and_value(err_msg)
+            if bad_col and bad_col in col_types and attempt + 1 < max_attempts:
+                prev_type = col_types[bad_col]
+                try:
+                    next_type = _next_column_type_on_copy_error(bad_col, prev_type, bad_val, err_msg)
+                except ValueError as type_exc:
+                    raise ValueError(str(type_exc)) from exc
+                warning_msg = (
+                    f"Widened column '{bad_col}' of '{table_name}' from {prev_type} to {next_type} "
+                    f"after COPY mismatch."
                 )
-                col_types[bad_col] = "TEXT"
-                widened = True
-            elif attempt == 0 and any(t != "TEXT" for t in col_types.values()) and (
-                "invalid input syntax" in err_msg.lower() or "out of range" in err_msg.lower()
-            ):
-                logger.warning(
-                    "Widening non-TEXT columns of '%s' to TEXT after COPY data error: %s",
-                    table_name,
-                    err_msg,
-                )
-                for k in list(col_types.keys()):
-                    col_types[k] = "TEXT"
-                widened = True
-
-            if widened and attempt < 2:
+                logger.warning("%s (%s)", warning_msg, err_msg)
+                warnings.append(warning_msg)
+                col_types[bad_col] = next_type
                 continue
             raise ValueError(f"Unable to ingest CSV via PostgreSQL COPY: {exc}") from exc
         finally:
@@ -293,8 +345,9 @@ def ingest_csv_file(
 
     table_name = resolve_table_name(filename, user_id=user_id)
     eng = get_engine()
+    warnings: list[str] = []
     if is_postgres(eng):
-        row_count, indexed_cols, ingestion_mode = _ingest_postgres_copy(
+        row_count, indexed_cols, ingestion_mode, warnings = _ingest_postgres_copy(
             file_path=file_path,
             encoding=encoding,
             table_name=table_name,
@@ -336,6 +389,7 @@ def ingest_csv_file(
         embedding_indexed=embedding_indexed,
         indexed_columns=indexed_cols,
         ingestion_mode=ingestion_mode,
+        warnings=warnings,
     )
 
 

@@ -179,8 +179,8 @@ def test_postgres_copy_auto_indexing_analyze_and_column_widening(tmp_path):
             attempt_counter["copy_calls"] += 1
             if attempt_counter["copy_calls"] == 1:
                 raise ValueError(
-                    'invalid input syntax for type bigint: "N/A"\n'
-                    'CONTEXT:  COPY _stg_u_1_big_demo, line 2, column "qty": "N/A"'
+                    'invalid input syntax for type bigint: "5.5"\n'
+                    'CONTEXT:  COPY _stg_u_1_big_demo, line 2, column qty: "5.5"'
                 )
             yield FakeCopy()
 
@@ -189,7 +189,7 @@ def test_postgres_copy_auto_indexing_analyze_and_column_widening(tmp_path):
     fake_eng = MagicMock()
     fake_eng.raw_connection.side_effect = lambda: fake_raw
 
-    row_count, idx_cols, mode = ingestion._ingest_postgres_copy(
+    row_count, idx_cols, mode, warnings = ingestion._ingest_postgres_copy(
         file_path=csv_file,
         encoding="utf-8",
         table_name="u_1_big_demo",
@@ -201,11 +201,133 @@ def test_postgres_copy_auto_indexing_analyze_and_column_widening(tmp_path):
     assert mode == "postgres_copy"
     assert {"order_id", "order_date", "region"}.issubset(idx_cols)
     assert attempt_counter["copy_calls"] == 2
-    assert any('"qty" TEXT' in sql for sql in executed_sql)
+    assert any('"qty" DOUBLE PRECISION' in sql for sql in executed_sql)
+    assert not any('"qty" TEXT' in sql for sql in executed_sql)
+    assert any("BIGINT to DOUBLE PRECISION" in w for w in warnings)
     assert any("COPY " in sql and "FORMAT csv" in sql for sql in executed_sql)
     assert any("CREATE INDEX IF NOT EXISTS" in sql for sql in executed_sql)
     assert any('ANALYZE "u_1_big_demo";' in sql for sql in executed_sql)
     assert b"order_id,order_date,region" in b"".join(copied_chunks)
+
+
+def test_postgres_copy_refuses_silent_numeric_to_text_downgrade_and_widens_overflow(tmp_path):
+    csv_file = tmp_path / "dirty_numeric.csv"
+    csv_file.write_text("order_id,qty,revenue\n1,5,100.0\n", encoding="utf-8")
+    df_sample = pd.read_csv(csv_file)
+
+    class OverflowThenOkCursor:
+        calls = 0
+
+        def __init__(self):
+            self.rowcount = 1
+            self.executed: list[str] = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql: str) -> None:
+            self.executed.append(sql)
+
+        @contextmanager
+        def copy(self, _copy_sql: str):
+            OverflowThenOkCursor.calls += 1
+            if OverflowThenOkCursor.calls == 1:
+                raise ValueError(
+                    'value "9999999999999999999999" is out of range for type bigint\n'
+                    'CONTEXT:  COPY _stg_u_1_dirty_numeric, line 2, column qty: "9999999999999999999999"'
+                )
+            yield MagicMock()
+
+    seen_sql: list[str] = []
+
+    def make_raw_overflow():
+        raw = MagicMock()
+
+        def make_cur():
+            c = OverflowThenOkCursor()
+            orig_exec = c.execute
+
+            def record_exec(sql: str):
+                seen_sql.append(sql)
+                orig_exec(sql)
+
+            c.execute = record_exec  # type: ignore[method-assign]
+            return c
+
+        raw.cursor.side_effect = make_cur
+        return raw
+
+    eng_overflow = MagicMock()
+    eng_overflow.raw_connection.side_effect = make_raw_overflow
+    row_count, _, _, warnings = ingestion._ingest_postgres_copy(
+        file_path=csv_file,
+        encoding="utf-8",
+        table_name="u_1_dirty_numeric",
+        columns=list(df_sample.columns),
+        df_sample=df_sample,
+        eng=eng_overflow,
+    )
+    assert row_count == 1
+    assert any('"qty" NUMERIC' in sql for sql in seen_sql)
+    assert not any('"qty" TEXT' in sql for sql in seen_sql)
+    assert any("BIGINT to NUMERIC" in w for w in warnings)
+
+    class BadTextInNumericCursor:
+        def __init__(self):
+            self.rowcount = 1
+            self.executed: list[str] = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql: str) -> None:
+            self.executed.append(sql)
+
+        @contextmanager
+        def copy(self, _copy_sql: str):
+            raise ValueError(
+                'invalid input syntax for type bigint: "N/A"\n'
+                'CONTEXT:  COPY _stg_u_1_dirty_numeric, line 2, column qty: "N/A"'
+            )
+            yield
+
+    non_numeric_sql: list[str] = []
+
+    def make_raw_bad():
+        raw = MagicMock()
+
+        def make_cur():
+            c = BadTextInNumericCursor()
+            orig_exec = c.execute
+
+            def record_exec(sql: str):
+                non_numeric_sql.append(sql)
+                orig_exec(sql)
+
+            c.execute = record_exec  # type: ignore[method-assign]
+            return c
+
+        raw.cursor.side_effect = make_cur
+        return raw
+
+    eng_bad = MagicMock()
+    eng_bad.raw_connection.side_effect = make_raw_bad
+    with pytest.raises(ValueError, match="Refusing to convert a numeric column to TEXT"):
+        ingestion._ingest_postgres_copy(
+            file_path=csv_file,
+            encoding="utf-8",
+            table_name="u_1_dirty_numeric",
+            columns=list(df_sample.columns),
+            df_sample=df_sample,
+            eng=eng_bad,
+        )
+    assert not any('"qty" TEXT' in sql for sql in non_numeric_sql)
 
 
 def test_detect_csv_encoding_handles_multibyte_split_at_64k_boundary(tmp_path):

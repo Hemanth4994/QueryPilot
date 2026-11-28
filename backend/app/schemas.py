@@ -150,6 +150,7 @@ class UploadResponse(BaseModel):
     embedding_indexed: bool = True
     indexed_columns: list[str] = Field(default_factory=list)
     ingestion_mode: str = "standard"
+    warnings: list[str] = Field(default_factory=list)
 
 
 class JobSubmittedResponse(BaseModel):

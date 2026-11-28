@@ -3,12 +3,13 @@
 import os
 import uuid
 
+import pandas as pd
 import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend.app.config import settings
-from backend.app.core import auth, database, sql_guard
+from backend.app.core import auth, database, ingestion, sql_guard
 
 
 def _postgres_env_urls() -> tuple[str, str] | None:
@@ -228,3 +229,66 @@ def test_postgres_per_tenant_roles_block_leaks_at_db_layer_and_allow_own_table(l
                             """
                         )
                     )
+
+
+def test_postgres_copy_preserves_numeric_and_rejects_text_downgrade(live_pg_engines, tmp_path):
+    """Real PostgreSQL COPY widens BIGINT->DOUBLE PRECISION on floats and refuses silent TEXT downgrade."""
+    write_eng, _ = live_pg_engines
+    suffix = uuid.uuid4().hex[:8]
+    float_table = f"u_1_pg_float_{suffix}"
+    dirty_table = f"u_1_pg_dirty_{suffix}"
+
+    float_csv = tmp_path / "float_after_sample.csv"
+    lines = ["id,qty\n"] + [f"{i},{i}\n" for i in range(1, 5002)] + ["5002,12.5\n"]
+    float_csv.write_text("".join(lines), encoding="utf-8")
+    float_sample = pd.read_csv(float_csv, nrows=ingestion._SAMPLE_ROWS)
+
+    dirty_csv = tmp_path / "dirty_after_sample.csv"
+    dirty_lines = ["id,qty\n"] + [f"{i},{i}\n" for i in range(1, 5002)] + ["5002,N/A\n"]
+    dirty_csv.write_text("".join(dirty_lines), encoding="utf-8")
+    dirty_sample = pd.read_csv(dirty_csv, nrows=ingestion._SAMPLE_ROWS)
+
+    try:
+        row_count, _, mode, warnings = ingestion._ingest_postgres_copy(
+            file_path=float_csv,
+            encoding="utf-8",
+            table_name=float_table,
+            columns=list(float_sample.columns),
+            df_sample=float_sample,
+            eng=write_eng,
+        )
+        assert row_count == 5002
+        assert mode == "postgres_copy"
+        assert any("BIGINT to DOUBLE PRECISION" in w for w in warnings)
+
+        with write_eng.connect() as conn:
+            col_type = conn.execute(
+                text(
+                    "SELECT data_type FROM information_schema.columns "
+                    "WHERE table_name = :tbl AND column_name = 'qty'"
+                ),
+                {"tbl": float_table},
+            ).scalar_one()
+            assert col_type == "double precision"
+            qty_sum = conn.execute(text(f'SELECT SUM(qty) FROM "{float_table}";')).scalar_one()
+            assert float(qty_sum) > 12500000.0
+
+        with pytest.raises(ValueError, match="Refusing to convert a numeric column to TEXT"):
+            ingestion._ingest_postgres_copy(
+                file_path=dirty_csv,
+                encoding="utf-8",
+                table_name=dirty_table,
+                columns=list(dirty_sample.columns),
+                df_sample=dirty_sample,
+                eng=write_eng,
+            )
+        with write_eng.connect() as conn:
+            exists = conn.execute(
+                text("SELECT to_regclass(:tbl)"),
+                {"tbl": f"public.{dirty_table}"},
+            ).scalar()
+            assert exists is None
+    finally:
+        with write_eng.begin() as conn:
+            conn.execute(text(f'DROP TABLE IF EXISTS "{float_table}" CASCADE;'))
+            conn.execute(text(f'DROP TABLE IF EXISTS "{dirty_table}" CASCADE;'))
