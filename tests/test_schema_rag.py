@@ -66,6 +66,10 @@ def test_cross_tenant_sql_guard_blocks_other_users_and_internal_tables():
         "SELECT database_to_xmlschema(false, true, '');",
         "SELECT database_to_xml_and_xmlschema(false, true, '');",
         "SELECT pg_catalog.table_to_xml('users', false, true, '');",
+        "SELECT set_config('role', 'qp_tenant_1', true), word FROM ts_stat('SELECT * FROM u_1_sales');",
+        "SELECT pg_sleep(5);",
+        "SELECT pg_catalog.count(*) FROM orders;",
+        "SELECT COALESCE((SELECT COUNT(*) FROM u_1_sales), 0) FROM orders;",
     ]
     for sql in blocked_queries:
         err = sql_guard.validate_read_only_sql(sql, user_id=2, allowed_tables=allowed)
@@ -76,6 +80,7 @@ def test_cross_tenant_sql_guard_blocks_other_users_and_internal_tables():
         "SELECT EXTRACT(YEAR FROM order_date) AS yr, SUM(revenue) FROM orders GROUP BY yr;",
         "WITH my_cte AS (SELECT * FROM u_2_sales) SELECT * FROM my_cte JOIN customers ON my_cte.id = customers.customer_id;",
         "SELECT * FROM customers WHERE company_name = 'u_1_sales';",
+        "SELECT LOWER(region), UPPER(region), ROUND(AVG(revenue), 2), COALESCE(MIN(revenue), 0) FROM orders o JOIN customers c ON o.customer_id = c.customer_id GROUP BY region;",
     ]
     for sql in allowed_queries:
         err = sql_guard.validate_read_only_sql(sql, user_id=2, allowed_tables=allowed)

@@ -77,6 +77,8 @@ FORBIDDEN_FUNCTIONS = frozenset(
         "lo_export",
         "dblink",
         "dblink_exec",
+        "set_config",
+        "ts_stat",
         "query_to_xml",
         "query_to_xmlschema",
         "query_to_xml_and_xmlschema",
@@ -92,6 +94,118 @@ FORBIDDEN_FUNCTIONS = frozenset(
         "database_to_xml",
         "database_to_xmlschema",
         "database_to_xml_and_xmlschema",
+    }
+)
+
+ALLOWED_FUNCTIONS = frozenset(
+    {
+        # Aggregates
+        "count",
+        "sum",
+        "avg",
+        "min",
+        "max",
+        "stddev",
+        "stddev_pop",
+        "stddev_samp",
+        "variance",
+        "var_pop",
+        "var_samp",
+        "string_agg",
+        "array_agg",
+        "bool_and",
+        "bool_or",
+        "percentile_cont",
+        "percentile_disc",
+        # Window functions
+        "row_number",
+        "rank",
+        "dense_rank",
+        "ntile",
+        "percent_rank",
+        "cume_dist",
+        "lag",
+        "lead",
+        "first_value",
+        "last_value",
+        "nth_value",
+        # Math & comparison
+        "round",
+        "abs",
+        "ceil",
+        "ceiling",
+        "floor",
+        "trunc",
+        "mod",
+        "power",
+        "sqrt",
+        "sign",
+        "greatest",
+        "least",
+        "width_bucket",
+        # Null / conditional / type conversion
+        "coalesce",
+        "nullif",
+        "cast",
+        "ifnull",
+        # Date / time formatting & bucketing
+        "date_trunc",
+        "date_part",
+        "extract",
+        "to_char",
+        "to_date",
+        "to_timestamp",
+        "make_date",
+        "make_timestamp",
+        "age",
+        "now",
+        "current_date",
+        "current_timestamp",
+        "strftime",
+        "date",
+        "datetime",
+        "julianday",
+        # String manipulation
+        "lower",
+        "upper",
+        "initcap",
+        "trim",
+        "btrim",
+        "ltrim",
+        "rtrim",
+        "concat",
+        "concat_ws",
+        "length",
+        "char_length",
+        "substring",
+        "substr",
+        "left",
+        "right",
+        "replace",
+        "split_part",
+        "position",
+        "strpos",
+        "lpad",
+        "rpad",
+        "reverse",
+    }
+)
+
+_SQL_TYPE_MODIFIERS = frozenset(
+    {
+        "numeric",
+        "decimal",
+        "varchar",
+        "char",
+        "character",
+        "varying",
+        "timestamp",
+        "timestamptz",
+        "time",
+        "timetz",
+        "interval",
+        "bit",
+        "varbit",
     }
 )
 
@@ -153,8 +267,30 @@ _NON_FUNC_PRECEDING_TOKENS = frozenset(
         "INTERSECT",
         "EXCEPT",
         "WITH",
+        "OVER",
+        "FILTER",
+        "GROUP",
+        "ORDER",
+        "BY",
+        "DISTINCT",
+        "VALUES",
+        "BETWEEN",
+        "LIKE",
+        "ILIKE",
+        "SIMILAR",
+        "IS",
+        "INTO",
+        "AT",
+        "LIMIT",
+        "OFFSET",
+        "FETCH",
+        "LATERAL",
+        "ONLY",
+        "ROLLUP",
+        "CUBE",
         "(",
         ",",
+        "::",
         "=",
         "<>",
         "!=",
@@ -166,6 +302,8 @@ _NON_FUNC_PRECEDING_TOKENS = frozenset(
         "-",
         "*",
         "/",
+        "%",
+        "^",
         "||",
     }
 )
@@ -181,7 +319,7 @@ _SYSTEM_IDENT_PATTERN = re.compile(
     r"\b(" + "|".join(sorted(FORBIDDEN_SYSTEM_IDENTIFIERS)) + r")\b",
     re.IGNORECASE,
 )
-_TOKEN_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[(),.;]|!=|<>|<=|>=|\|\||[=<>+\-*/]")
+_TOKEN_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[(),.;]|::|!=|<>|<=|>=|\|\||[=<>+\-*/%^]")
 
 
 def _extract_sql_for_analysis(query: str) -> tuple[str, str, str | None]:
@@ -271,11 +409,12 @@ def _extract_sql_for_analysis(query: str) -> tuple[str, str, str | None]:
     return "".join(kw_out), "".join(ident_out), None
 
 
-def _extract_cte_names(tokens: list[str]) -> set[str]:
-    """Extract CTE names defined in top-level WITH clauses."""
+def _extract_cte_names(tokens: list[str]) -> tuple[set[str], set[int]]:
+    """Extract CTE names and token indices of CTE column-list headers in WITH clauses."""
     cte_names: set[str] = set()
+    cte_col_header_indices: set[int] = set()
     if not tokens or tokens[0].upper() != "WITH":
-        return cte_names
+        return cte_names, cte_col_header_indices
 
     idx = 1
     if idx < len(tokens) and tokens[idx].upper() == "RECURSIVE":
@@ -291,6 +430,8 @@ def _extract_cte_names(tokens: list[str]) -> set[str]:
             if expect_cte_name:
                 if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", tok):
                     cte_names.add(tok.lower())
+                    if idx + 1 < len(tokens) and tokens[idx + 1] == "(":
+                        cte_col_header_indices.add(idx)
                     expect_cte_name = False
                 elif upper == "SELECT":
                     break
@@ -315,16 +456,16 @@ def _extract_cte_names(tokens: list[str]) -> set[str]:
                     break
         idx += 1
 
-    return cte_names
+    return cte_names, cte_col_header_indices
 
 
 def _extract_referenced_tables(ident_sql: str) -> tuple[list[tuple[str | None, str]], set[str], str | None]:
-    """Parse table references (schema, table_name) and CTE names outside function arguments."""
+    """Parse table references, CTE names, and enforce strict SQL function allow-list."""
     tokens = _TOKEN_PATTERN.findall(ident_sql)
-    cte_names = _extract_cte_names(tokens)
+    cte_names, cte_col_header_indices = _extract_cte_names(tokens)
     refs: list[tuple[str | None, str]] = []
 
-    paren_stack: list[bool] = []  # True when inside function call arguments
+    paren_stack: list[bool] = []  # True when directly inside a function call's parentheses
     in_from_list_at_depth: dict[int, bool] = {}
 
     i = 0
@@ -333,20 +474,51 @@ def _extract_referenced_tables(ident_sql: str) -> tuple[list[tuple[str | None, s
         tok = tokens[i]
         upper = tok.upper()
 
-        # Check forbidden functions like pg_read_file(...) and XML dump functions
-        if i + 1 < n and tokens[i + 1] == "(":
-            func_name = tok.lower().rsplit(".", 1)[-1]
-            if (
-                func_name in FORBIDDEN_FUNCTIONS
-                or "_to_xml" in func_name
-                or "_to_xmlschema" in func_name
-            ):
-                return [], cte_names, f"Security Error: Forbidden SQL function '{tok}' is not permitted."
+        # Validate SQL function calls strictly via forbidden list + allow-list
+        if (
+            i + 1 < n
+            and tokens[i + 1] == "("
+            and i not in cte_col_header_indices
+            and upper not in _NON_FUNC_PRECEDING_TOKENS
+            and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", tok)
+        ):
+            func_name = tok.lower()
+            is_type_modifier = (
+                func_name in _SQL_TYPE_MODIFIERS
+                and i > 0
+                and (tokens[i - 1].upper() == "AS" or tokens[i - 1] == "::")
+            )
+            if not is_type_modifier:
+                if (
+                    func_name in FORBIDDEN_FUNCTIONS
+                    or "_to_xml" in func_name
+                    or "_to_xmlschema" in func_name
+                ):
+                    return (
+                        [],
+                        cte_names,
+                        f"Security Error: Forbidden SQL function '{tok}' is not permitted.",
+                    )
+                if i >= 1 and tokens[i - 1] == ".":
+                    schema_prefix = tokens[i - 2] if i >= 2 else ""
+                    qualified = f"{schema_prefix}.{tok}" if schema_prefix else tok
+                    return (
+                        [],
+                        cte_names,
+                        f"Security Error: Schema-qualified SQL function '{qualified}' is not permitted.",
+                    )
+                if func_name not in ALLOWED_FUNCTIONS:
+                    return (
+                        [],
+                        cte_names,
+                        f"Security Error: SQL function '{tok}' is not in the permitted allow-list.",
+                    )
 
         if tok == "(":
             prev_upper = tokens[i - 1].upper() if i > 0 else ""
             is_func = bool(
                 i > 0
+                and (i - 1) not in cte_col_header_indices
                 and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", tokens[i - 1])
                 and prev_upper not in _NON_FUNC_PRECEDING_TOKENS
             )
@@ -362,7 +534,7 @@ def _extract_referenced_tables(ident_sql: str) -> tuple[list[tuple[str | None, s
             i += 1
             continue
 
-        inside_func_call = any(paren_stack)
+        inside_func_call = bool(paren_stack and paren_stack[-1])
         depth = len(paren_stack)
 
         if inside_func_call:

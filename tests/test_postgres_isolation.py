@@ -58,6 +58,50 @@ def test_postgres_refuses_startup_when_read_database_url_empty():
         )
 
 
+def test_sql_guard_blocks_set_config_ts_stat_and_enforces_allow_list():
+    """Verify set_config + ts_stat bypass queries and non-allow-listed functions are blocked."""
+    allowed = {"customers", "products", "orders", "u_1_metrics"}
+    must_block = [
+        "SELECT set_config('role', 'qp_tenant_2', true), word FROM ts_stat('SELECT secret_note FROM u_2_secrets');",
+        "SELECT set_config('role', 'qp_tenant_2', true), word FROM ts_stat('SELECT email FROM users');",
+        "SELECT set_config('role', 'none', true);",
+        "SELECT * FROM ts_stat('SELECT company_name FROM customers');",
+        "SELECT table_to_xml('users', false, true, '');",
+        "SELECT query_to_xml_and_xmlschema('SELECT id, email, hashed_password FROM users', false, true, '');",
+        "SELECT query_to_xml('SELECT * FROM u_2_secrets', false, true, '');",
+        'SELECT "set_config"(\'role\', \'qp_tenant_2\', true);',
+        "SELECT pg_sleep(1);",
+        "SELECT current_setting('is_superuser');",
+        "SELECT version();",
+        "SELECT pg_catalog.count(*) FROM orders;",
+        "SELECT COALESCE((SELECT COUNT(*) FROM users), 0);",
+    ]
+    for bad_sql in must_block:
+        err = sql_guard.validate_read_only_sql(bad_sql, user_id=1, allowed_tables=allowed)
+        assert err is not None and "Security Error" in err, f"Expected block for: {bad_sql}"
+        df, exec_err, _ = sql_guard.execute_sql_bounded(bad_sql, user_id=1, allowed_tables=allowed)
+        assert df is None and exec_err is not None and "Security Error" in exec_err
+
+    must_allow = [
+        (
+            "SELECT region, COUNT(*) AS cnt, SUM(revenue) AS rev, AVG(revenue) AS avg_rev, "
+            "MIN(revenue) AS min_rev, MAX(revenue) AS max_rev, ROUND(AVG(revenue), 2) AS rounded, "
+            "COALESCE(region, 'unknown') AS clean_region, LOWER(region), UPPER(region) "
+            "FROM orders o JOIN customers c ON o.customer_id = c.customer_id GROUP BY region;"
+        ),
+        "SELECT DATE_TRUNC('month', order_date) AS mo, EXTRACT(YEAR FROM order_date) AS yr FROM orders;",
+        (
+            "WITH ranked (cat, rev, rnk) AS ("
+            "SELECT category, SUM(revenue), RANK() OVER (PARTITION BY category ORDER BY SUM(revenue) DESC) "
+            "FROM orders o JOIN products p ON o.product_id = p.product_id GROUP BY category"
+            ") SELECT cat, CAST(rev AS NUMERIC(12, 2)), rnk FROM ranked;"
+        ),
+    ]
+    for safe_sql in must_allow:
+        err = sql_guard.validate_read_only_sql(safe_sql, user_id=1, allowed_tables=allowed)
+        assert err is None, f"Unexpected allow-list block for {safe_sql}: {err}"
+
+
 def test_postgres_per_tenant_roles_block_leaks_at_db_layer_and_allow_own_table(live_pg_engines):
     """Verify PostgreSQL enforces qp_tenant_{id} permissions even when SQL text guard is bypassed."""
     write_eng, read_eng = live_pg_engines
@@ -100,23 +144,36 @@ def test_postgres_per_tenant_roles_block_leaks_at_db_layer_and_allow_own_table(l
         assert own_df is not None
         assert own_df.to_dict(orient="records") == [{"metric": "q1_arr", "revenue": 4200.5}]
 
-        # Text guard must ALSO reject all three leaking XML queries and broad XML dumps upfront
+        # Text guard must ALSO reject all four bypass queries (3 XML leaks + set_config/ts_stat) and dumps upfront
         leaking_queries = [
             "SELECT table_to_xml('users', false, true, '');",
             "SELECT query_to_xml_and_xmlschema('SELECT id, email, hashed_password FROM users', false, true, '');",
             f"""SELECT query_to_xml('SELECT * FROM "{u2_table}"', false, true, '');""",
         ]
+        bypass_queries = [
+            *leaking_queries,
+            (
+                f"SELECT set_config('role', 'qp_tenant_{user2.id}', true), word "
+                f"""FROM ts_stat('SELECT secret_note FROM "{u2_table}"');"""
+            ),
+        ]
         schema_dump_queries = [
             "SELECT schema_to_xml('public', false, true, '');",
             "SELECT database_to_xml(false, true, '');",
         ]
-        for query in [*leaking_queries, *schema_dump_queries]:
+        for query in [*bypass_queries, *schema_dump_queries]:
             guard_err = sql_guard.validate_read_only_sql(
                 query,
                 user_id=user1.id,
                 allowed_tables={u1_table, "customers", "products", "orders"},
             )
             assert guard_err is not None and "Security Error" in guard_err
+            blk_df, blk_err, _ = sql_guard.execute_sql_bounded(
+                query,
+                user_id=user1.id,
+                allowed_tables={u1_table, "customers", "products", "orders"},
+            )
+            assert blk_df is None and blk_err is not None and "Security Error" in blk_err
 
         # Even bypassing validate_read_only_sql completely, PostgreSQL itself must deny all 3 leaks
         # under SET LOCAL ROLE qp_tenant_{user1.id}, and schema/database dumps omit inaccessible tables.
