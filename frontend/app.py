@@ -366,6 +366,8 @@ if uploaded_file is not None:
                 f"⚠️ Saved table '{upload_result['table_name']}' ({row_total:,} rows{idx_note}), "
                 "but Schema RAG indexing failed. Click Reindex Schema RAG once Gemini API is available."
             )
+        for warning_msg in upload_result.get("warnings") or []:
+            st.sidebar.warning(str(warning_msg))
         with st.sidebar.expander("Preview Data"):
             preview_df = pd.DataFrame(upload_result["preview"], columns=upload_result["columns"])
             st.dataframe(preview_df)
